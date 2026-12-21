@@ -11,8 +11,8 @@ Reusable automation scripts for [NethServer 8](https://github.com/NethServer/ns8
 | `check-ui-tests-needed.yml` | Decides whether UI tests should run based on a configurable strategy (`on_ui_change`, `on_renovate_ui_change`, `never`) and detected file changes. |
 | `publish-branch.yml` | Builds and publishes module container images. |
 | `module-info.yml` | Resolves and exposes module metadata (name, tag, full image name, image list) as workflow outputs. |
-| `build-apidoc.yml` | Generates API JSON Schema documentation. |
-| `clean-apidoc.yml` | Removes previously generated API JSON Schema documentation. |
+| `build-apidoc.yml` | Deprecated, does nothing but print a warning. Remove it from your module. |
+| `clean-apidoc.yml` | Deprecated, does nothing but print a warning. Remove it from your module. |
 | `scan-with-trivy.yml` | Scans module images with [Trivy](https://trivy.dev/) for vulnerabilities, optionally generating an SBOM and updating the GitHub Dependency Graph. |
 
 ## Running tests locally

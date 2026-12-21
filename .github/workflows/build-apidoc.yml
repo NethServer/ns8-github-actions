@@ -1,29 +1,18 @@
 name: "Build API JSON Schema docs"
 
+# Deprecated: the API documentation is no longer published, see
+# NethServer/dev#8471. Kept as a no-op so the modules that still call it
+# do not fail. It will be removed.
+
 on:
   workflow_call:
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   publish-apidocs:
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v7
-
-      - name: "Build the docs"
-        uses: NethServer/ns8-github-actions/.github/actions/build-apidoc@v1
-
-      - name: "Publish the docs"
+      - name: "Deprecation warning"
         run: |
-          # Push the API documents
-          git config user.name nethbot
-          git config user.email nethbot@nethesis.it
-          git add .apidoc/dst
-          TREE=$(git write-tree --prefix=.apidoc/dst)
-          REMOTE_BRANCH="apidoc-${{ github.ref_name }}"
-          COMMIT=$(git commit-tree -m "${REMOTE_BRANCH}" ${TREE})
-          git push -f origin $COMMIT:refs/heads/${REMOTE_BRANCH}
-          echo "::notice title=API documentation is available at URL::https://github.com/${{ github.repository }}/tree/${REMOTE_BRANCH}"
-
+          echo "::warning title=build-apidoc is deprecated::The API documentation is no longer published. Remove .github/workflows/build-apidoc.yml and .github/workflows/clean-apidoc.yml from this repository. See https://github.com/NethServer/dev/issues/8471"

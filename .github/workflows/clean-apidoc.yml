@@ -1,20 +1,18 @@
 name: "Clean API JSON Schema docs"
 
+# Deprecated: the API documentation is no longer published, see
+# NethServer/dev#8471. Kept as a no-op so the modules that still call it
+# do not fail. It will be removed.
+
 on:
   workflow_call:
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   clean-apidoc:
     runs-on: ubuntu-26.04
     steps:
-      - id: checkout
-        uses: actions/checkout@v7
-      - id: cleanup
+      - name: "Deprecation warning"
         run: |
-          REMOTE_BRANCH="apidoc-${{ github.event.ref }}"
-          if git fetch -q origin "${REMOTE_BRANCH}"; then
-            git push -f origin ":${REMOTE_BRANCH}"
-          fi
+          echo "::warning title=clean-apidoc is deprecated::The API documentation is no longer published. Remove .github/workflows/build-apidoc.yml and .github/workflows/clean-apidoc.yml from this repository. See https://github.com/NethServer/dev/issues/8471"

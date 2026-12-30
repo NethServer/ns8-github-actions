@@ -184,7 +184,6 @@ jobs:
             -f target_url="${RUN_URL}" > /dev/null
 
       - name: Check out the shared test runner
-        if: ${{ inputs.script == '' }}
         uses: actions/checkout@v7
         with:
           repository: NethServer/ns8-github-actions
@@ -241,84 +240,8 @@ jobs:
           test -e /dev/kvm || { echo "::error::/dev/kvm is missing on runner '${{ inputs.runs_on }}'"; exit 1; }
           ls -l /dev/kvm
 
-      - name: Create the VM directory
-        run: |
-          set -euo pipefail
-          # /mnt on the current ubuntu-26.04 image is the root filesystem, which
-          # reports 87G free. The path is kept for runner images that do give
-          # /mnt its own larger disk.
-          sudo mkdir -p "${VM_DIR}"
-          sudo chown "$USER:$USER" "${VM_DIR}"
-
-      - name: Install QEMU and cloud-image tooling
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils skopeo
-          # Ubuntu 26.04 confines unprivileged user namespaces by default, which
-          # rootless podman needs.
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-
-      - name: Generate the CI SSH key
-        run: |
-          set -euo pipefail
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          # $HOME rather than a hardcoded /home/runner: runs_on is an input, and
-          # a self-hosted runner need not run as `runner`.
-          keyfile="${HOME}/.ssh/ns8ci"
-          # A self-hosted runner keeps its filesystem between jobs, where
-          # ssh-keygen would stop on its overwrite prompt.
-          rm -f "${keyfile}" "${keyfile}.pub"
-          # RSA in PEM form: a module suite that still pins paramiko 2.9.2
-          # needs it to talk to OpenSSH 8.7 and later. A current paramiko
-          # handles rsa-sha2-* on its own and does not care.
-          ssh-keygen -t rsa -b 4096 -m PEM -N '' -C ns8-ci -f "${keyfile}"
-          echo "SSH_KEYFILE=${keyfile}" >> "${GITHUB_ENV}"
-          # Same reason: appending unconditionally would stack duplicate Host
-          # blocks on a reused runner.
-          if ! grep -qx 'Host ns8' ~/.ssh/config 2>/dev/null; then
-            cat >> ~/.ssh/config <<EOF
-          Host ns8
-            HostName ${VM_IP}
-            User root
-            IdentityFile ${keyfile}
-            StrictHostKeyChecking no
-            UserKnownHostsFile /dev/null
-            BatchMode yes
-            ConnectTimeout 10
-            ServerAliveInterval 30
-            ServerAliveCountMax 20
-            LogLevel ERROR
-          EOF
-          fi
-          chmod 600 ~/.ssh/config
-
-      - name: Build the host bridge and NAT
-        run: |
-          set -euxo pipefail
-          sudo modprobe tun
-          sudo sysctl -w net.ipv4.ip_forward=1
-          sudo ip link add name "${BR}" type bridge
-          sudo ip addr add "${GW_IP}/24" dev "${BR}"
-          sudo ip link set "${BR}" up
-          sudo ip tuntap add dev "${TAP}" mode tap user "$USER"
-          sudo ip link set "${TAP}" master "${BR}"
-          sudo ip link set "${TAP}" up
-          sudo chmod 0666 /dev/kvm /dev/net/tun
-          sudo chmod 0666 /dev/vhost-net || true
-          # Docker ships preinstalled on the runners and sets FORWARD to DROP.
-          # Without these the guest boots fine and then cannot reach any registry.
-          sudo iptables -t nat -A POSTROUTING -s "${SUBNET}" ! -d "${SUBNET}" -j MASQUERADE
-          sudo iptables -I FORWARD 1 -i "${BR}" -j ACCEPT
-          sudo iptables -I FORWARD 1 -o "${BR}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-
-      - name: Point the runner podman at the host network namespace
-        run: |
-          set -euo pipefail
-          # test-module.sh runs podman with no --network, so the robot container
-          # would otherwise reach the guest through pasta or slirp4netns
-          # depending on the podman version the runner image ships that month.
-          mkdir -p ~/.config/containers
-          printf '[containers]\nnetns = "host"\n' > ~/.config/containers/containers.conf
+      - name: Prepare runner host, bridge, and SSH key
+        run: bash "${{ github.workspace }}/.ci-actions/scripts/vm-host-setup.sh"
 
       - name: Describe the image under test
         env:
@@ -329,7 +252,6 @@ jobs:
           SETUP_CLUSTER: ${{ inputs.setup_cluster }}
         run: |
           set -uo pipefail
-          # Both would otherwise fail much later, and far from the cause.
           if [ -z "${IMAGE_URL}" ] && [ -z "${COREMODULES}" ]; then
             echo "::error::set image_url to test a module, or coremodules to test ns8-core"
             exit 1
@@ -343,7 +265,6 @@ jobs:
             exit 1
           fi
           echo "IMAGE_URL=${IMAGE_URL}" >> "${GITHUB_ENV}"
-          # Through env, not spliced in: a value with shell syntax would run.
           guest="${DISTRO}"
           artifact_name_suffix=""
           if [ -n "${ARTIFACT_SUFFIX}" ]; then
@@ -353,7 +274,6 @@ jobs:
           echo "ARTIFACT_NAME_SUFFIX=${artifact_name_suffix}" >> "${GITHUB_ENV}"
 
           if [ -z "${IMAGE_URL}" ]; then
-            # ns8-core: every image the suite hands to install.sh is under test.
             {
               echo "### Core images"
               echo
@@ -376,14 +296,6 @@ jobs:
             exit 0
           fi
 
-          # A tag can be repushed, a digest cannot, so the summary carries both:
-          # it has to say exactly which artifact the suite ran against.
-          #
-          # Failing here rather than twenty minutes later at add-module: the
-          # usual cause is a publish workflow that has not finished, or a
-          # build-images.sh publishing under a name module-info does not derive.
-          # No --no-tags: it only skips listing tags, and the skopeo 1.4 that
-          # ubuntu-22.04 ships does not know the flag.
           if ! raw=$(skopeo inspect "docker://${IMAGE_URL}" 2>&1); then
             echo "::error::cannot resolve ${IMAGE_URL}"
             echo "${raw}"
@@ -402,122 +314,19 @@ jobs:
           echo "IMAGE_DIGEST=${digest}" >> "${GITHUB_ENV}"
 
       - name: Build the cloud-init seed
-        run: |
-          set -euo pipefail
-          pubkey=$(cat "${SSH_KEYFILE}.pub")
-
-          cat > "${VM_DIR}/meta-data" <<EOF
-          instance-id: ns8-ci-0001
-          local-hostname: ns8-ci
-          EOF
-
-          cat > "${VM_DIR}/network-config" <<EOF
-          version: 2
-          ethernets:
-            eth0:
-              # Both distributions rename interfaces, so the MAC pinned on the
-              # QEMU command line is the only stable selector. Debian keeps its
-              # predictable name without set-name, and suites expect eth0.
-              match:
-                macaddress: "${VM_MAC}"
-              set-name: eth0
-              dhcp4: false
-              dhcp6: false
-              addresses:
-                - "${VM_IP}/24"
-              # Not netplan's "default" keyword: cloud-init runs the route
-              # destination through ipaddress and raises on anything else.
-              routes:
-                - to: 0.0.0.0/0
-                  via: "${GW_IP}"
-              # The bridge runs no resolver: the runner's systemd-resolved only
-              # listens on 127.0.0.53, which the guest cannot reach.
-              nameservers:
-                addresses: [1.1.1.1, 8.8.8.8]
-              mtu: 1500
-          EOF
-
-          cat > "${VM_DIR}/user-data" <<EOF
-          #cloud-config
-          hostname: ns8-ci
-          fqdn: ns8-ci.test.local
-          prefer_fqdn_over_hostname: true
-          # cloud-init's own template maps the FQDN to loopback, which is wrong
-          # for a WireGuard endpoint. The real entry is written in runcmd.
-          manage_etc_hosts: false
-
-          disable_root: false
-          ssh_pwauth: false
-          users:
-            # No lock_passwd here: root has no password, cc_users_groups handles
-            # the password before the keys, and unlocking an empty one raises
-            # before the authorized_keys ever get written.
-            - name: root
-              ssh_authorized_keys:
-                - "${pubkey}"
-
-          growpart:
-            mode: auto
-            devices: ["/"]
-          resize_rootfs: true
-
-          write_files:
-            - path: /etc/ssh/sshd_config.d/00-ci-root.conf
-              permissions: '0600'
-              content: |
-                PermitRootLogin prohibit-password
-                PubkeyAuthentication yes
-                UseDNS no
-            # Module images are pulled rootless by the module user, which does
-            # not exist yet at provisioning time, so neither its registries.conf
-            # nor its auth.json can be seeded. Both have to be host-wide.
-            - path: /usr/local/sbin/ns8ci-prepare
-              permissions: '0755'
-              content: |
-                #!/bin/bash
-                # Debian cloud images run systemd-resolved, whose stub listener
-                # holds :53 and blocks any module that publishes that port.
-                # Rocky's cloud image does not run it, so this is a no-op there.
-                if systemctl is-active --quiet systemd-resolved; then
-                    systemctl disable --now systemd-resolved
-                    rm -f /etc/resolv.conf
-                    printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf
-                fi
-                # The image boots once under another machine-id and leaves a runtime
-                # journal behind. The core would then point promtail at
-                # /run/log/journal, where nothing new arrives.
-                if [ -d "/var/log/journal/\$(cat /etc/machine-id)" ]; then
-                    journalctl --flush
-                    rm -rf /run/log/journal/*
-                fi
-                # Debian names the unit ssh.service, Rocky sshd.service.
-                systemctl restart ssh 2>/dev/null || systemctl restart sshd
-
-          runcmd:
-            - [ bash, -c, "echo '${VM_IP} ns8-ci.test.local ns8-ci' >> /etc/hosts" ]
-            - [ /usr/local/sbin/ns8ci-prepare ]
-
-          final_message: "cloud-init done after \$UPTIME seconds"
-          EOF
-
-          cd "${VM_DIR}"
-          cloud-localds -v --network-config=network-config seed.iso user-data meta-data
+        run: bash "${{ github.workspace }}/.ci-actions/scripts/vm-cloud-init.sh"
 
       - name: Resolve the published image checksum
         run: |
           set -euo pipefail
-          # Kept as a script: the fetch step re-runs it when a download fails
-          # its checksum, which happens while a distribution republishes.
           cat > "${VM_DIR}/resolve-sum.sh" <<'EOS'
           #!/bin/bash
           set -uo pipefail
           base="${CLOUD_IMAGE_URL%/*}"
           file="${CLOUD_IMAGE_URL##*/}"
           case "${IMAGE_ALGO}" in
-            sha256) curl -fsSL --retry 3 --retry-delay 2 "${base}/CHECKSUM" \
-                      | awk -v f="${file}" '$0 ~ "\\("f"\\) =" {print $NF}' ;;
-            sha512) curl -fsSL --retry 3 --retry-delay 2 "${base}/SHA512SUMS" \
-                      | awk -v f="${file}" '$2==f {print $1}' ;;
+            sha256) curl -fsSL --retry 3 --retry-delay 2 "${base}/CHECKSUM"                       | awk -v f="${file}" '$0 ~ "\("f"\) =" {print $NF}' ;;
+            sha512) curl -fsSL --retry 3 --retry-delay 2 "${base}/SHA512SUMS"                       | awk -v f="${file}" '$2==f {print $1}' ;;
           esac
           EOS
           chmod +x "${VM_DIR}/resolve-sum.sh"
@@ -529,18 +338,12 @@ jobs:
           export IMAGE_ALGO="${algo}"
           echo "IMAGE_ALGO=${algo}" >> "${GITHUB_ENV}"
 
-          # Keying on the published checksum means a new point release changes
-          # the key by itself, and a hit is the upstream image whatever its age.
           sum=$("${VM_DIR}/resolve-sum.sh" || true)
           if [ -z "${sum}" ]; then
-            # A weekly key still caches, but nothing can verify the bytes, so
-            # this must not pass unnoticed.
             echo "::warning::no checksum reachable beside ${CLOUD_IMAGE_URL}; caching on a weekly key and skipping verification"
             sum="week-$(date -u +%G-%V)"
           fi
           echo "IMAGE_SUM=${sum}" >> "${GITHUB_ENV}"
-          # cloud_image_url can aim two callers with the same distro at
-          # different images. On the weekly key nothing else separates them.
           echo "IMAGE_URL_ID=$(printf '%s' "${CLOUD_IMAGE_URL}" | sha256sum | cut -c1-12)" >> "${GITHUB_ENV}"
           echo "checksum: ${sum}"
 
@@ -565,11 +368,7 @@ jobs:
               echo "fetched=false" >> "${GITHUB_OUTPUT}"
               exit 0
             fi
-            # actions/cache/save cannot overwrite a key that exists, so this
-            # entry survives until GitHub evicts it and every run until then
-            # refetches. Only the cache is lost: the image is verified before
-            # it boots either way.
-            echo "::warning::the cached image does not match ${IMAGE_SUM}, refetching. The stale entry stays until GitHub evicts it."
+            echo "::warning::the cached image does not match ${IMAGE_SUM}, refetching."
             rm -f base.qcow2
           fi
           for attempt in 1 2; do
@@ -581,9 +380,6 @@ jobs:
               echo "::error::${CLOUD_IMAGE_URL} does not match its published checksum"
               exit 1
             fi
-            # Debian republishes into latest/ in place, so the checksum read a
-            # moment ago can describe a release the download just missed.
-            echo "::warning::checksum mismatch on a fresh download, re-resolving once"
             new=$("${VM_DIR}/resolve-sum.sh" || true)
             if [ -n "${new}" ] && [ "${new}" != "${IMAGE_SUM}" ]; then
               IMAGE_SUM="${new}"
@@ -593,104 +389,32 @@ jobs:
           echo "fetched=true" >> "${GITHUB_OUTPUT}"
 
       - uses: actions/cache/save@v6
-        # Saved here rather than by actions/cache's post-job step, which would
-        # run after the guest has written gigabytes into the disk.
-        if: steps.image.outputs.fetched == 'true'
+        if: ${{ steps.image.outputs.fetched == 'true' }}
         with:
           path: ${{ env.VM_DIR }}/base.qcow2
           key: cloud-image-${{ inputs.distro }}-${{ env.IMAGE_URL_ID }}-${{ env.IMAGE_SUM }}
 
-      - name: Prepare the guest disk
+      - name: Create the guest disk
         run: |
           set -euo pipefail
           cd "${VM_DIR}"
-          # A copy, so the cached base stays exactly what the checksum says.
           cp base.qcow2 guest.qcow2
           qemu-img resize guest.qcow2 "${{ inputs.disk_size }}"
           qemu-img info guest.qcow2
 
       - name: Boot the VM
-        run: |
-          set -euo pipefail
-          cd "${VM_DIR}"
-          # cache=unsafe: the guest writes gigabytes of container layers and is
-          # destroyed at the end of the job, so host-side flushing buys nothing.
-          # virtio-rng avoids entropy stalls during GPG and JVM startup.
-          qemu-system-x86_64 \
-            -name ns8-ci \
-            -machine q35,accel=kvm \
-            -cpu host \
-            -smp ${{ inputs.vm_cpus }},sockets=1,cores=${{ inputs.vm_cpus }},threads=1 \
-            -m ${{ inputs.vm_mem }} \
-            -display none -monitor none \
-            -serial file:"${VM_DIR}/console.log" \
-            -device virtio-rng-pci \
-            -drive if=virtio,file="${VM_DIR}/guest.qcow2",format=qcow2,cache=unsafe,discard=unmap \
-            -drive if=virtio,file="${VM_DIR}/seed.iso",format=raw,readonly=on \
-            -netdev tap,id=n0,ifname="${TAP}",script=no,downscript=no,vhost=on \
-            -device virtio-net-pci,netdev=n0,mac="${VM_MAC}" \
-            -daemonize -pidfile "${VM_DIR}/qemu.pid"
-
-      - name: Wait for the VM to be ready
-        run: |
-          set -uo pipefail
-          for i in $(seq 1 120); do
-            timeout 2 bash -c "</dev/tcp/${VM_IP}/22" 2>/dev/null && ok=1 && break
-            sleep 2
-          done
-          if [ "${ok:-0}" != "1" ]; then
-            echo "::error::the guest never opened port 22"
-            tail -n 300 "${VM_DIR}/console.log" || true
-            exit 1
-          fi
-          set -e
-          # Port 22 answers as soon as sshd starts, which is before cloud-init
-          # has written root's authorized_keys, and runcmd restarts sshd later.
-          # Retry only on ssh's own failure (255), not on a cloud-init error.
-          for i in $(seq 1 30); do
-            rc=0
-            ssh ns8 'cloud-init status --wait --long' || rc=$?
-            [ "${rc}" != "255" ] && break
-            sleep 4
-          done
-          [ "${rc}" = "0" ] || exit "${rc}"
-          ssh ns8 'systemctl is-system-running --wait || true'
-          ssh ns8 'cat /etc/os-release | head -2; hostname -f; df -h /; free -m; ip -4 -o addr show'
-          # Proves routing, NAT and DNS in one second, instead of discovering a
-          # FORWARD DROP twenty minutes later as a registry timeout.
-          ssh ns8 'getent hosts registry-1.docker.io'
-
-      - name: Preflight - reach the VM over SSH from inside a container
-        run: |
-          set -euo pipefail
-          podman run --rm -v "$HOME/.ssh:/keys:ro" docker.io/library/alpine:3 sh -c \
-            "apk add --no-cache openssh-client >/dev/null && \
-             ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 \
-                 -i /keys/ns8ci root@${VM_IP} 'echo CONTAINER_TO_VM_SSH_OK; hostname -f'"
-
-      - name: Install the NS8 core
-        if: inputs.setup_cluster
         env:
-          # corebranch picks which install.sh is downloaded; the script still
-          # hardcodes ns8-stable as the core image, so testing another one means
-          # passing it here.
+          VM_CPUS: ${{ inputs.vm_cpus }}
+          VM_MEM: ${{ inputs.vm_mem }}
+        run: bash "${{ github.workspace }}/.ci-actions/scripts/vm-boot.sh"
+
+      - name: Install the NS8 core and initialise the cluster
+        if: ${{ inputs.setup_cluster }}
+        env:
           INSTALL_ARGS: ${{ inputs.install_args }}
         run: |
           set -euo pipefail
-          # INSTALL_ARGS is left unquoted on purpose: install.sh iterates over
-          # its positional arguments, so a space-separated list has to split.
-          # deb.debian.org sometimes resets a download: retry it instead of failing the whole job.
-          ssh ns8 "set -e; cd /root; \
-            if [ -d /etc/apt/apt.conf.d ]; then echo 'Acquire::Retries \"5\";' > /etc/apt/apt.conf.d/80-ci-retries; fi; \
-            curl -fsSL --retry 3 -O https://raw.githubusercontent.com/NethServer/ns8-core/${{ inputs.corebranch }}/core/install.sh; \
-            bash install.sh ${INSTALL_ARGS}"
-
-      - name: Initialise the cluster
-        if: inputs.setup_cluster
-        run: |
-          set -euo pipefail
-          # 10.5.4.0/24 overlaps neither the bridge nor the 10.0.2.0/24 that
-          # slirp4netns uses for its host-loopback entries.
+          ssh ns8 "set -e; cd /root;             if [ -d /etc/apt/apt.conf.d ]; then echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-ci-retries; fi;             curl -fsSL --retry 3 -O https://raw.githubusercontent.com/NethServer/ns8-core/${{ inputs.corebranch }}/core/install.sh;             bash install.sh ${INSTALL_ARGS}"
           ssh ns8 "create-cluster ${VM_IP}:55820 10.5.4.0/24 Nethesis,1234"
           ssh ns8 'api-cli run list-installed-modules | head -c 400; echo'
 

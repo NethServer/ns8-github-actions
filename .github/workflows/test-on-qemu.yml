@@ -117,6 +117,11 @@ on:
         type: boolean
         default: false
         description: "Open a tmate shell when the suite fails"
+      cache_cluster:
+        required: false
+        type: boolean
+        default: true
+        description: "Cache a pre-installed NS8 cluster qcow2 image (with weekly OS package rotation)"
       run_ui_tests:
         required: false
         type: boolean
@@ -252,6 +257,7 @@ jobs:
           SETUP_CLUSTER: ${{ inputs.setup_cluster }}
         run: |
           set -uo pipefail
+          # Both would otherwise fail much later, and far from the cause.
           if [ -z "${IMAGE_URL}" ] && [ -z "${COREMODULES}" ]; then
             echo "::error::set image_url to test a module, or coremodules to test ns8-core"
             exit 1
@@ -265,6 +271,7 @@ jobs:
             exit 1
           fi
           echo "IMAGE_URL=${IMAGE_URL}" >> "${GITHUB_ENV}"
+          # Through env, not spliced in: a value with shell syntax would run.
           guest="${DISTRO}"
           artifact_name_suffix=""
           if [ -n "${ARTIFACT_SUFFIX}" ]; then
@@ -274,6 +281,7 @@ jobs:
           echo "ARTIFACT_NAME_SUFFIX=${artifact_name_suffix}" >> "${GITHUB_ENV}"
 
           if [ -z "${IMAGE_URL}" ]; then
+            # ns8-core: every image the suite hands to install.sh is under test.
             {
               echo "### Core images"
               echo
@@ -296,6 +304,14 @@ jobs:
             exit 0
           fi
 
+          # A tag can be repushed, a digest cannot, so the summary carries both:
+          # it has to say exactly which artifact the suite ran against.
+          #
+          # Failing here rather than twenty minutes later at add-module: the
+          # usual cause is a publish workflow that has not finished, or a
+          # build-images.sh publishing under a name module-info does not derive.
+          # No --no-tags: it only skips listing tags, and the skopeo 1.4 that
+          # ubuntu-22.04 ships does not know the flag.
           if ! raw=$(skopeo inspect "docker://${IMAGE_URL}" 2>&1); then
             echo "::error::cannot resolve ${IMAGE_URL}"
             echo "${raw}"
@@ -319,14 +335,18 @@ jobs:
       - name: Resolve the published image checksum
         run: |
           set -euo pipefail
+          # Kept as a script: the fetch step re-runs it when a download fails
+          # its checksum, which happens while a distribution republishes.
           cat > "${VM_DIR}/resolve-sum.sh" <<'EOS'
           #!/bin/bash
           set -uo pipefail
           base="${CLOUD_IMAGE_URL%/*}"
           file="${CLOUD_IMAGE_URL##*/}"
           case "${IMAGE_ALGO}" in
-            sha256) curl -fsSL --retry 3 --retry-delay 2 "${base}/CHECKSUM"                       | awk -v f="${file}" '$0 ~ "\("f"\) =" {print $NF}' ;;
-            sha512) curl -fsSL --retry 3 --retry-delay 2 "${base}/SHA512SUMS"                       | awk -v f="${file}" '$2==f {print $1}' ;;
+            sha256) curl -fsSL --retry 3 --retry-delay 2 "${base}/CHECKSUM" \
+                      | awk -v f="${file}" '$0 ~ "\\("f"\\) =" {print $NF}' ;;
+            sha512) curl -fsSL --retry 3 --retry-delay 2 "${base}/SHA512SUMS" \
+                      | awk -v f="${file}" '$2==f {print $1}' ;;
           esac
           EOS
           chmod +x "${VM_DIR}/resolve-sum.sh"
@@ -338,23 +358,56 @@ jobs:
           export IMAGE_ALGO="${algo}"
           echo "IMAGE_ALGO=${algo}" >> "${GITHUB_ENV}"
 
+          # Keying on the published checksum means a new point release changes
+          # the key by itself, and a hit is the upstream image whatever its age.
           sum=$("${VM_DIR}/resolve-sum.sh" || true)
           if [ -z "${sum}" ]; then
+            # A weekly key still caches, but nothing can verify the bytes, so
+            # this must not pass unnoticed.
             echo "::warning::no checksum reachable beside ${CLOUD_IMAGE_URL}; caching on a weekly key and skipping verification"
             sum="week-$(date -u +%G-%V)"
           fi
           echo "IMAGE_SUM=${sum}" >> "${GITHUB_ENV}"
+          # cloud_image_url can aim two callers with the same distro at
+          # different images. On the weekly key nothing else separates them.
           echo "IMAGE_URL_ID=$(printf '%s' "${CLOUD_IMAGE_URL}" | sha256sum | cut -c1-12)" >> "${GITHUB_ENV}"
           echo "checksum: ${sum}"
 
+      - name: Compute pre-installed cluster cache key
+        id: cluster-key
+        if: ${{ inputs.cache_cluster && inputs.setup_cluster && inputs.coremodules == '' }}
+        run: |
+          set -euo pipefail
+          core_digest=$(skopeo inspect "docker://ghcr.io/nethserver/core:${{ inputs.corebranch }}" | jq -r '.Digest')
+          install_sha=$(curl -fsSL "https://raw.githubusercontent.com/NethServer/ns8-core/${{ inputs.corebranch }}/core/install.sh" | sha256sum | cut -c1-16)
+          case "${{ inputs.distro }}" in
+            rocky9)
+              repo_sha=$(curl -fsSL --retry 3                 "https://dl.rockylinux.org/pub/rocky/9/BaseOS/x86_64/os/repodata/repomd.xml"                 "https://dl.rockylinux.org/pub/rocky/9/AppStream/x86_64/os/repodata/repomd.xml"                 | sha256sum | cut -c1-16 || true) ;;
+            debian13|trixie)
+              repo_sha=$(curl -fsSL --retry 3                 "https://deb.debian.org/debian/dists/trixie/InRelease"                 "https://deb.debian.org/debian/dists/trixie-updates/InRelease"                 "https://deb.debian.org/debian-security/dists/trixie-security/InRelease"                 | sha256sum | cut -c1-16 || true) ;;
+            *) repo_sha="" ;;
+          esac
+          [ -n "${repo_sha}" ] || repo_sha="week-$(date -u +%G-%V)"
+          echo "key=ns8-cluster-${{ inputs.distro }}-${{ inputs.corebranch }}-${IMAGE_URL_ID}-${IMAGE_SUM:0:12}-${core_digest#sha256:}-${install_sha}-${repo_sha}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore pre-installed NS8 cluster image
+        id: cluster-cache
+        if: ${{ inputs.cache_cluster && inputs.setup_cluster && inputs.coremodules == '' }}
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.VM_DIR }}/cluster-ready.qcow2
+          key: ${{ steps.cluster-key.outputs.key }}
+
       - uses: actions/cache/restore@v6
         id: image-cache
+        if: ${{ steps.cluster-cache.outputs.cache-hit != 'true' }}
         with:
           path: ${{ env.VM_DIR }}/base.qcow2
           key: cloud-image-${{ inputs.distro }}-${{ env.IMAGE_URL_ID }}-${{ env.IMAGE_SUM }}
 
       - name: Fetch and verify the cloud image
         id: image
+        if: ${{ steps.cluster-cache.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
           cd "${VM_DIR}"
@@ -368,7 +421,11 @@ jobs:
               echo "fetched=false" >> "${GITHUB_OUTPUT}"
               exit 0
             fi
-            echo "::warning::the cached image does not match ${IMAGE_SUM}, refetching."
+            # actions/cache/save cannot overwrite a key that exists, so this
+            # entry survives until GitHub evicts it and every run until then
+            # refetches. Only the cache is lost: the image is verified before
+            # it boots either way.
+            echo "::warning::the cached image does not match ${IMAGE_SUM}, refetching. The stale entry stays until GitHub evicts it."
             rm -f base.qcow2
           fi
           for attempt in 1 2; do
@@ -380,6 +437,9 @@ jobs:
               echo "::error::${CLOUD_IMAGE_URL} does not match its published checksum"
               exit 1
             fi
+            # Debian republishes into latest/ in place, so the checksum read a
+            # moment ago can describe a release the download just missed.
+            echo "::warning::checksum mismatch on a fresh download, re-resolving once"
             new=$("${VM_DIR}/resolve-sum.sh" || true)
             if [ -n "${new}" ] && [ "${new}" != "${IMAGE_SUM}" ]; then
               IMAGE_SUM="${new}"
@@ -389,17 +449,24 @@ jobs:
           echo "fetched=true" >> "${GITHUB_OUTPUT}"
 
       - uses: actions/cache/save@v6
-        if: ${{ steps.image.outputs.fetched == 'true' }}
+        # Saved here rather than by actions/cache's post-job step, which would
+        # run after the guest has written gigabytes into the disk.
+        if: ${{ steps.cluster-cache.outputs.cache-hit != 'true' && steps.image.outputs.fetched == 'true' }}
         with:
           path: ${{ env.VM_DIR }}/base.qcow2
           key: cloud-image-${{ inputs.distro }}-${{ env.IMAGE_URL_ID }}-${{ env.IMAGE_SUM }}
 
-      - name: Create the guest disk
+      - name: Prepare the guest disk
         run: |
           set -euo pipefail
           cd "${VM_DIR}"
-          cp base.qcow2 guest.qcow2
-          qemu-img resize guest.qcow2 "${{ inputs.disk_size }}"
+          if [ -f cluster-ready.qcow2 ]; then
+            qemu-img create -f qcow2 -b cluster-ready.qcow2 -F qcow2 guest.qcow2
+          else
+            # A copy, so the cached base stays exactly what the checksum says.
+            cp base.qcow2 guest.qcow2
+            qemu-img resize guest.qcow2 "${{ inputs.disk_size }}"
+          fi
           qemu-img info guest.qcow2
 
       - name: Boot the VM
@@ -408,15 +475,64 @@ jobs:
           VM_MEM: ${{ inputs.vm_mem }}
         run: bash "${{ github.workspace }}/.ci-actions/scripts/vm-boot.sh"
 
-      - name: Install the NS8 core and initialise the cluster
-        if: ${{ inputs.setup_cluster }}
+      - name: Install the NS8 core
+        if: ${{ inputs.setup_cluster && steps.cluster-cache.outputs.cache-hit != 'true' }}
         env:
+          # corebranch picks which install.sh is downloaded; the script still
+          # hardcodes ns8-stable as the core image, so testing another one means
+          # passing it here.
           INSTALL_ARGS: ${{ inputs.install_args }}
+          USE_CACHE: ${{ inputs.cache_cluster && inputs.coremodules == '' }}
         run: |
           set -euo pipefail
-          ssh ns8 "set -e; cd /root;             if [ -d /etc/apt/apt.conf.d ]; then echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-ci-retries; fi;             curl -fsSL --retry 3 -O https://raw.githubusercontent.com/NethServer/ns8-core/${{ inputs.corebranch }}/core/install.sh;             bash install.sh ${INSTALL_ARGS}"
+          # INSTALL_ARGS is left unquoted on purpose: install.sh iterates over
+          # its positional arguments, so a space-separated list has to split.
+          # deb.debian.org sometimes resets a download: retry it instead of failing the whole job.
+          ssh ns8 "set -e; cd /root;             if [ -d /etc/apt/apt.conf.d ]; then echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-ci-retries; fi;             curl -fsSL --retry 3 -O https://raw.githubusercontent.com/NethServer/ns8-core/${{ inputs.corebranch }}/core/install.sh;             if [ '${USE_CACHE}' = 'true' ]; then bash install.sh; else bash install.sh ${INSTALL_ARGS}; fi"
+
+      - name: Initialise the cluster
+        if: ${{ inputs.setup_cluster && steps.cluster-cache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          # 10.5.4.0/24 overlaps neither the bridge nor the 10.0.2.0/24 that
+          # slirp4netns uses for its host-loopback entries.
           ssh ns8 "create-cluster ${VM_IP}:55820 10.5.4.0/24 Nethesis,1234"
           ssh ns8 'api-cli run list-installed-modules | head -c 400; echo'
+
+      - name: Snapshot clean NS8 cluster for caching
+        if: ${{ inputs.cache_cluster && inputs.setup_cluster && inputs.coremodules == '' && steps.cluster-cache.outputs.cache-hit != 'true' }}
+        env:
+          VM_CPUS: ${{ inputs.vm_cpus }}
+          VM_MEM: ${{ inputs.vm_mem }}
+        run: |
+          set -euo pipefail
+          pid=$(cat "${VM_DIR}/qemu.pid")
+          ssh ns8 'if command -v cloud-init >/dev/null 2>&1; then cloud-init clean --logs; fi; sync; systemctl poweroff' || true
+          for i in $(seq 1 45); do
+            kill -0 "${pid}" 2>/dev/null || break
+            sleep 2
+          done
+          if kill -0 "${pid}" 2>/dev/null; then
+            echo "::error::VM did not power off cleanly before snapshot"
+            exit 1
+          fi
+          rm -f "${VM_DIR}/qemu.pid"
+          mv "${VM_DIR}/guest.qcow2" "${VM_DIR}/cluster-ready.qcow2"
+          qemu-img create -f qcow2 -b cluster-ready.qcow2 -F qcow2 "${VM_DIR}/guest.qcow2"
+          bash "${{ github.workspace }}/.ci-actions/scripts/vm-boot.sh"
+
+      - uses: actions/cache/save@v6
+        if: ${{ inputs.cache_cluster && inputs.setup_cluster && inputs.coremodules == '' && steps.cluster-cache.outputs.cache-hit != 'true' }}
+        with:
+          path: ${{ env.VM_DIR }}/cluster-ready.qcow2
+          key: ${{ steps.cluster-key.outputs.key }}
+
+      - name: Register module image override
+        if: ${{ inputs.cache_cluster && inputs.setup_cluster && inputs.coremodules == '' && inputs.image_url != '' }}
+        run: |
+          set -euo pipefail
+          mod_name=$(printf '%s' "${IMAGE_URL##*/}" | cut -d: -f1)
+          ssh ns8 "redis-cli hset cluster/override/modules '${mod_name}' '${IMAGE_URL}'"
 
       - name: Run the test suite
         id: suite
